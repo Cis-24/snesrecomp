@@ -112,6 +112,16 @@ echo "=== PPU mosaic table without a line 0 ==="
     -lm -o "$OUT/ppu_mosaic_table_test"
 "$OUT/ppu_mosaic_table_test"
 
+echo "=== PPU mosaic block behind a window edge ==="
+"$CC" -std=c11 -Wall -Wextra -O1 \
+    -DSNESRECOMP_REVERSE_DEBUG=0 \
+    -I "$ROOT/runner/src" -I "$ROOT/runner/src/snes" \
+    "$ROOT/tests/ppu/ppu_mosaic_window_test.c" \
+    "$ROOT/runner/src/snes/ppu.c" \
+    "$ROOT/runner/src/snes/ppu_legacy.c" \
+    -lm -o "$OUT/ppu_mosaic_window_test"
+"$OUT/ppu_mosaic_window_test"
+
 echo "=== PPU Mode 2 offset-per-tile rows ==="
 "$CC" -std=c11 -Wall -Wextra -O1 \
     -DSNESRECOMP_REVERSE_DEBUG=0 \

@@ -707,6 +707,14 @@ static inline uint8 PpuMosaicAt(Ppu *ppu, int i) {
   return ppu->mosaicModulo[(unsigned)i < (unsigned)kPpuXPixels ? i : (i < 0 ? 0 : kPpuXPixels - 1)];
 }
 
+// How far a span that starts at x lies inside its mosaic block: the renderers
+// fetch a block's pixel at the block start, x - lead, also when a window edge
+// cuts the block (on hardware the window applies after the mosaic). Edges in
+// the widescreen border keep the fetch at x, as before.
+static inline int PpuMosaicLead(Ppu *ppu, int x) {
+  return (unsigned)x < (unsigned)kPpuXPixels ? x - PpuMosaicAt(ppu, x) : 0;
+}
+
 // The vertical block counts from the first visible line, not from line 0: with
 // size 4, lines 1-4 show line 1's row and lines 5-8 line 5's.
 static inline int PpuMosaicLine(const Ppu *ppu, int y) {
@@ -1771,10 +1779,13 @@ static void PpuDrawBackground_4bpp_mosaic(Ppu *ppu,
     if (win.bits & (1 << windex))
       continue;  // layer is disabled for this window part
     int sx = win.edges[windex];
-    int ws_sx = sx;
+    // The window applies after the mosaic: a block cut by a window edge keeps
+    // the pixel at its start, so the fetch starts `lead` pixels left of sx.
+    int lead = PpuMosaicLead(ppu, sx);
+    int ws_sx = sx - lead;
     PpuZbufType *dstz = dstbuf->data + sx + kPpuExtraLeftRight;
     PpuZbufType *dstz_end = dstbuf->data + win.edges[windex + 1] + kPpuExtraLeftRight;
-    uint x = sx + ppu->hScroll[layer];
+    uint x = sx - lead + ppu->hScroll[layer];
     const uint16 *tp = tps[x >> 8 & 1] + ((x >> 3) & 0x1f);
     const uint16 *tp_last = tps[x >> 8 & 1] + 31, *tp_next = tps[(x >> 8 & 1) ^ 1];
     x &= 7;
@@ -1795,7 +1806,7 @@ static void PpuDrawBackground_4bpp_mosaic(Ppu *ppu,
             dstz[i] = pixel + z;
         } while (++i != w);
       }
-      dstz += w, x += w, ws_sx += w;
+      dstz += w, x += w + lead, ws_sx += w + lead, lead = 0;
       for (; x >= 8; x -= 8)
         tp = (tp != tp_last) ? tp + 1 : tp_next;
       w = mosaic_size;
@@ -2065,9 +2076,11 @@ static void PpuDrawBackground_2bpp_mosaic(Ppu *ppu, PpuPixelPrioBufs *dstbuf, in
     if (win.bits & (1 << windex))
       continue;  // layer is disabled for this window part
     int sx = win.edges[windex];
+    // Fetch at the block start, also behind a window edge (PpuMosaicLead).
+    int lead = PpuMosaicLead(ppu, sx);
     PpuZbufType *dstz = dstbuf->data + sx + kPpuExtraLeftRight;
     PpuZbufType *dstz_end = dstbuf->data + win.edges[windex + 1] + kPpuExtraLeftRight;
-    uint x = sx + ppu->hScroll[layer];
+    uint x = sx - lead + ppu->hScroll[layer];
     const uint16 *tp = tps[x >> 8 & 1] + ((x >> 3) & 0x1f);
     const uint16 *tp_last = tps[x >> 8 & 1] + 31, *tp_next = tps[(x >> 8 & 1) ^ 1];
     x &= 7;
@@ -2088,7 +2101,7 @@ static void PpuDrawBackground_2bpp_mosaic(Ppu *ppu, PpuPixelPrioBufs *dstbuf, in
             dstz[i] = pixel + z;
         } while (++i != w);
       }
-      dstz += w, x += w;
+      dstz += w, x += w + lead, lead = 0;
       for (; x >= 8; x -= 8)
         tp = (tp != tp_last) ? tp + 1 : tp_next;
       w = mosaic_size;
@@ -2140,6 +2153,9 @@ static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y, 
     bool char_fill = PPU_m7charFill(ppu);
     if (mosaic_enabled) {
       int w = PPU_mosaicSize(ppu) - (x - PpuMosaicAt(ppu, x));
+      // Sample at the block start, also behind a window edge (PpuMosaicLead).
+      int lead = PpuMosaicLead(ppu, x);
+      xpos -= dx * lead, ypos -= dy * lead;
       do {
         w = IntMin(w, dstz_end - dstz);
         if ((uint32)(xpos | ypos) > outside_value) {
@@ -2154,7 +2170,8 @@ static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y, 
           int i = 0;
           do dstz[i] = pixel + z; while (++i != w);
         }
-      } while (xpos += dx * w, ypos += dy * w, dstz += w, w = PPU_mosaicSize(ppu), dstz_end - dstz != 0);
+      } while (xpos += dx * (w + lead), ypos += dy * (w + lead), lead = 0, dstz += w,
+               w = PPU_mosaicSize(ppu), dstz_end - dstz != 0);
     } else {
       do {
         if ((uint32)(xpos | ypos) > outside_value) {
