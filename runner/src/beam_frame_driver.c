@@ -10,6 +10,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "common_cpu_infra.h"
 #include "common_rtl.h"
@@ -110,6 +111,25 @@ static bool irq_wanted(void) {
   return !g_cpu._flag_I && irq_line_asserted();
 }
 
+/* HDMA's CPU time (snes.h snes_hdma_cpu_catch_up). The render walk performs
+ * HDMA after the CPU half, so the CPU half charges each step where the beam
+ * meets it; SNESRECOMP_HDMA_CHARGE=0 turns that off (comparison runs). */
+static bool hdma_cpu_charge_wanted(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("SNESRECOMP_HDMA_CHARGE");
+    on = (e && e[0] == '0') ? 0 : 1;
+  }
+  return on != 0;
+}
+
+/* Executed time the last settlement inside the run did not reach: a compiled
+ * body's tail, an interrupt handler's. Before any decision that depends on
+ * the clock, as the interpreter's per-opcode charge would have it. */
+static void charge_hdma_owed(void) {
+  snes_hdma_cpu_catch_up(g_snes, &g_cpu.master_cycles, true);
+}
+
 /* Master clocks the CPU has spent that the beam has not walked yet: the walk
  * stops one clock past an IRQ latch and owes the rest. */
 static uint64_t beam_debt(void) {
@@ -161,6 +181,7 @@ static void run_interrupt(uint32_t vector_addr, uint64_t deadline) {
    * and turns each compiled body into an immediate yield. */
   interp_bridge_set_master_deadline(0);
   update_resume_pc();
+  charge_hdma_owed();
 }
 
 void snes_beam_frame_driver_run_frame(void) {
@@ -193,6 +214,7 @@ void snes_beam_frame_driver_run_frame(void) {
   snes_set_hdma_beam_enabled(g_snes, false);
   snes_set_raster_irq_beam_enabled(true);
   snes_set_beam_on_master_clock(true);
+  snes_set_hdma_cpu_charge(hdma_cpu_charge_wanted());
   ppu_rasterBegin(g_ppu);
 
   /* NMITIMEN gates NMI; nothing is delivered before reset has run, since
@@ -238,6 +260,7 @@ void snes_beam_frame_driver_run_frame(void) {
       update_resume_pc();
       if (interp_bridge_lle_took_wai())
         s_wai_halted = true;
+      charge_hdma_owed();
     }
     /* Past the boundary, an interrupt belongs to the next frame. Delivering
      * one with the deadline already spent made the handler yield on its first
@@ -283,6 +306,9 @@ void snes_beam_frame_driver_run_frame(void) {
     int walk = 0;
     if (g_cpu.master_cycles < frame_end) /* slices exhausted */
       advance_parked(frame_end);
+    /* Every HDMA point before the boundary has to be stepped before the
+     * render walk restarts the tables from line 0. */
+    charge_hdma_owed();
     while (g_snes->beamMasterLast < frame_end && walk++ < 1200) {
       uint64_t before = g_snes->beamMasterLast;
       uint64_t want = frame_end - before;

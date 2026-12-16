@@ -360,25 +360,53 @@ uint64_t dma_hdmaMasterEstimate(Dma* dma) {
   return any ? (18u + perLine) * 224u + 128u : 0;
 }
 
-static void dma_hdmaLoadDescriptor(Dma* dma, DmaChannel* ch) {
+/* HDMA's CPU time, as snes9x 1.63 charges it (dma.cpp S9xStartHDMA,
+ * S9xDoHDMA, HDMAReadLineCount), returned by dma_initHdma, dma_doHdma and
+ * dma_doHdmaNoTransfer in master clocks:
+ *   - 18 (Timings.DMACPUSync) for a step with at least one live channel
+ *     (the init: at least one enabled channel);
+ *   - per live channel 8 per byte it moves;
+ *   - per live channel 8 for stepping its line counter, or, when the entry
+ *     runs out, the descriptor load: 8 for the line count, plus 16 for an
+ *     indirect channel's address; a terminating entry of an indirect channel
+ *     costs 16 when a later channel is still live, else 8.
+ * The engine stays this file's: the line counts, reloads and bytes moved are
+ * dma.c's, so both a host that runs HDMA on the beam and one that walks it
+ * after the CPU half get the same figure for the same tables. */
+#define HDMA_SYNC_CLOCKS 18u
+#define HDMA_BUS_CLOCKS 8u
+
+static uint32_t dma_hdmaLoadDescriptor(Dma* dma, DmaChannel* ch, bool later_live) {
+  uint32_t cost = HDMA_BUS_CLOCKS;
   ch->repCount = snes_read(dma->snes, (ch->aBank << 16) | ch->tableAdr++);
   ch->terminated = ch->repCount == 0;
   if (ch->indirect && !ch->terminated) {
     ch->size = snes_read(dma->snes, (ch->aBank << 16) | ch->tableAdr++);
     ch->size |= snes_read(dma->snes, (ch->aBank << 16) | ch->tableAdr++) << 8;
+    cost += 2u * HDMA_BUS_CLOCKS;
+  } else if (ch->indirect) {
+    cost += later_live ? 2u * HDMA_BUS_CLOCKS : HDMA_BUS_CLOCKS;
   }
   ch->doTransfer = !ch->terminated;
+  return cost;
 }
 
-void dma_initHdma(Dma* dma) {
+uint32_t dma_initHdma(Dma* dma) {
+  uint8_t enabled = 0;
+  uint32_t cost;
+  for (int i = 0; i < 8; i++)
+    if (dma->channel[i].hdmaActive) enabled |= (uint8_t)(1u << i);
+  if (!enabled) return 0;
+  cost = HDMA_SYNC_CLOCKS;
   for (int i = 0; i < 8; i++) {
     DmaChannel* ch = &dma->channel[i];
     if (!ch->hdmaActive) continue;
     dma->hdmaPendingInit &= (uint8_t)~(1u << i);
     ch->tableAdr = ch->aAdr;
-    dma_hdmaLoadDescriptor(dma, ch);
+    cost += dma_hdmaLoadDescriptor(dma, ch, (enabled & (uint8_t)(0xFEu << i)) != 0);
     ch->offIndex = 0;
   }
+  return cost;
 }
 
 void dma_primeHdmaFirstLine(Dma* dma) {
@@ -400,10 +428,23 @@ void dma_primeHdmaFirstLine(Dma* dma) {
   }
 }
 
-void dma_doHdma(Dma* dma) {
+static uint32_t dma_hdmaStep(Dma* dma, bool transfer) {
+  uint8_t live = 0;
+  uint32_t cost;
+  /* Live: switched on and either owing its table init or not yet past its
+   * terminating entry. snes9x drops a terminated channel from PPU.HDMA. */
+  for (int i = 0; i < 8; i++) {
+    const DmaChannel* ch = &dma->channel[i];
+    if (ch->hdmaActive &&
+        ((dma->hdmaPendingInit & (1u << i)) || !ch->terminated))
+      live |= (uint8_t)(1u << i);
+  }
+  if (!live) return 0;
+  cost = HDMA_SYNC_CLOCKS;
   for (int i = 0; i < 8; i++) {
     DmaChannel* ch = &dma->channel[i];
-    if (!ch->hdmaActive) continue;
+    const bool later_live = (live & (uint8_t)(0xFEu << i)) != 0;
+    if (!(live & (1u << i))) continue;
     /* A channel switched on part-way through a frame spends its first HDMA
      * slot loading the table header, and only transfers from the slot after.
      * Measured against Mesen on Gundam Wing's pre-fight screen, which enables
@@ -411,31 +452,48 @@ void dma_doHdma(Dma* dma) {
     if (dma->hdmaPendingInit & (1u << i)) {
       dma->hdmaPendingInit &= (uint8_t)~(1u << i);
       ch->tableAdr = ch->aAdr;
-      dma_hdmaLoadDescriptor(dma, ch);
+      cost += dma_hdmaLoadDescriptor(dma, ch, later_live);
       ch->offIndex = 0;
       continue;
     }
-    if (ch->terminated) continue;
 
     if (ch->doTransfer) {
       int len = transferLength[ch->mode & 7];
-      for (int j = 0; j < len; j++) {
-        uint8_t bAdr = (uint8_t)(ch->bAdr + bAdrOffsets[ch->mode & 7][j]);
-        g_ppu_wlog_src = kPpuWlogHdma;
-        if (ch->indirect)
-          dma_transferByte(dma, ch->size++, ch->indBank, bAdr, false, i);
-        else
-          dma_transferByte(dma, ch->tableAdr++, ch->aBank, bAdr, false, i);
-        g_ppu_wlog_src = kPpuWlogCpu;
+      if (transfer) {
+        for (int j = 0; j < len; j++) {
+          uint8_t bAdr = (uint8_t)(ch->bAdr + bAdrOffsets[ch->mode & 7][j]);
+          g_ppu_wlog_src = kPpuWlogHdma;
+          if (ch->indirect)
+            dma_transferByte(dma, ch->size++, ch->indBank, bAdr, false, i);
+          else
+            dma_transferByte(dma, ch->tableAdr++, ch->aBank, bAdr, false, i);
+          g_ppu_wlog_src = kPpuWlogCpu;
+        }
+      } else if (ch->indirect) {
+        ch->size = (uint16_t)(ch->size + len);
+      } else {
+        ch->tableAdr = (uint16_t)(ch->tableAdr + len);
       }
+      cost += HDMA_BUS_CLOCKS * (uint32_t)len;
     }
 
     ch->repCount--;
     ch->doTransfer = (ch->repCount & 0x80) != 0;
     if ((ch->repCount & 0x7f) == 0)
-      dma_hdmaLoadDescriptor(dma, ch);
+      cost += dma_hdmaLoadDescriptor(dma, ch, later_live);
+    else
+      cost += HDMA_BUS_CLOCKS;
   }
+  return cost;
 }
+
+uint32_t dma_doHdma(Dma* dma) { return dma_hdmaStep(dma, true); }
+
+/* dma_doHdma without its B-bus transfers: the table cursors, line counters
+ * and descriptor loads advance exactly as the real step would advance them.
+ * For a host whose CPU half has to know HDMA's cost at the beam position it
+ * happens, while the transfers themselves run in a render walk afterwards. */
+uint32_t dma_doHdmaNoTransfer(Dma* dma) { return dma_hdmaStep(dma, false); }
 
 /* ── HDMA ────────────────────────────────────────────────────────────────
  *

@@ -49,6 +49,10 @@ void cpu_write8(CpuState *cpu, uint8 bank, uint16 addr, uint8 v) {
 
 /* Beam. The driver only needs it to reach the boundary it asks for. */
 void snes_refresh_exempt(void) {}
+void snes_set_hdma_cpu_charge(bool enabled) { (void)enabled; }
+uint64_t snes_hdma_cpu_catch_up(Snes *snes, uint64_t *clock, bool charge) {
+  (void)snes; (void)clock; (void)charge; return 0;
+}
 void snes_set_hdma_beam_enabled(Snes *snes, bool enabled) { (void)snes; (void)enabled; }
 void snes_set_raster_irq_beam_enabled(bool enabled) { (void)enabled; }
 static bool s_beam_on_master_clock;

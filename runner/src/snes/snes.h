@@ -166,6 +166,26 @@ void snes_set_raster_irq_beam_enabled(bool enabled);
  * V=225 by the beam. Default: off. Host policy, not guest state, like the above. */
 void snes_set_beam_on_master_clock(bool enabled);
 bool snes_beam_on_master_clock(void);
+/* HDMA's CPU time for a host whose render walk performs HDMA after the CPU
+ * half (the beam frame driver). Hardware stops the CPU for every HDMA step:
+ * 12.8% of a field in FF6's battles. With beam HDMA off nobody charged it, so
+ * the CPU got that time for free, ran fewer lag frames than the console and
+ * drifted from it by up to 178 frames per route.
+ *
+ * snes_hdma_cpu_catch_up() visits every HDMA point (the init at V=0 H=20 and
+ * the step at H=1106 of lines 0-224, snes9x's positions) between
+ * the last call and *clock, in beam order. At each it steps the DMA unit's
+ * live HDMA state with dma_initHdma or dma_doHdmaNoTransfer (the tables as
+ * they are at that moment, with the channel registers the CPU has written so
+ * far) and, with `charge`, adds the step's cost to *clock. Time the call
+ * charges is scanned as well, so a point it reaches is visited too. Without
+ * `charge` the points are stepped and nothing is added (parked time: the CPU
+ * idles anyway). A clock that went backwards (load, rewind) or jumped more
+ * than 4096 lines restarts the scan from *clock without stepping. Returns the
+ * clocks added. Inert until enabled; host policy, not guest state. */
+void snes_set_hdma_cpu_charge(bool enabled);
+bool snes_hdma_cpu_charge_enabled(void);
+uint64_t snes_hdma_cpu_catch_up(Snes *snes, uint64_t *clock, bool charge);
 bool snes_next_irq_master(const Snes *snes, uint64_t now, uint64_t *out);
 
 /* Master clocks from the current beam position to the next programmed H/V IRQ

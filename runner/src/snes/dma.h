@@ -74,15 +74,20 @@ void dma_hdma_pending_init_set(Dma* dma, uint8_t mask);
 uint8_t dma_read(Dma* dma, uint16_t adr); // 43x0-43xf
 void dma_write(Dma* dma, uint16_t adr, uint8_t val); // 43x0-43xf
 void dma_doDma(Dma* dma);
-void dma_initHdma(Dma* dma);
-void dma_doHdma(Dma* dma);
+uint32_t dma_initHdma(Dma* dma);
+uint32_t dma_doHdma(Dma* dma);
 void dma_primeHdmaFirstLine(Dma* dma);
 uint64_t dma_hdmaMasterEstimate(Dma* dma);
 /* Per-scanline HDMA. A frame-model host owns these edges: call dma_initHdma()
  * once at the top of the visible field and dma_doHdma() before rendering each
- * scanline (FRAME_MODEL_HOSTS.md). */
-void dma_initHdma(Dma* dma);
-void dma_doHdma(Dma* dma);
+ * scanline (FRAME_MODEL_HOSTS.md). Both return the master clocks the step
+ * takes from the CPU (snes9x's figure, see dma.c). */
+uint32_t dma_initHdma(Dma* dma);
+uint32_t dma_doHdma(Dma* dma);
+/* dma_doHdma without the B-bus transfers: the same table state and the same
+ * return value, for a CPU half that charges HDMA where the beam meets it
+ * while a render walk performs the transfers afterwards. */
+uint32_t dma_doHdmaNoTransfer(Dma* dma);
 /* Perform the first HDMA transfer's REGISTER WRITES only, leaving all channel
  * state (table cursor, repCount, doTransfer) untouched. Hardware's vblank
  * init transfers each channel's first value before any visible pixel; a

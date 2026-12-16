@@ -68,6 +68,92 @@ void snes_set_hdma_beam_enabled(Snes *snes, bool enabled) {
   snes->hdmaBeamOff = !enabled;
 }
 
+/* ── HDMA's CPU time for a host that walks HDMA after the CPU half ──
+ * See snes.h. The scan is kept in master clocks: s_hdma_upto is the time
+ * scanned so far, s_hdma_next the time of the next HDMA point at or after it
+ * (s_hdma_next_line: -1 for the V=0 init, else the line of the step). The
+ * beam moves one position per master clock, so a time maps to a position
+ * from the beam's last known one, either side of beamMasterLast.
+ *
+ * The points are snes9x's (snes9x.h SNES_HDMA_INIT_HC, SNES_HDMA_START_HC):
+ * the init at H=20 of line 0, the steps at H=1106 of lines 0-224, near the
+ * hardware's H=1104; the scene-keyed comparisons are made against snes9x.
+ * A step a raster IRQ switches off earlier in its line is not charged: FF6's
+ * field IRQ writes HDMAEN about 70 CPU cycles into its handler, early in
+ * line 215 (the render walk applies that write from line 216 on). */
+#define SNES_FIELD_CLOCKS (262 * 1364)
+#define SNES_HDMA_INIT_H 20u
+#define SNES_HDMA_STEP_H 1106u
+static bool s_hdma_cpu_charge;
+static bool s_hdma_scan_valid;
+static uint64_t s_hdma_upto;
+static uint64_t s_hdma_next;
+static int s_hdma_next_line;
+
+void snes_set_hdma_cpu_charge(bool enabled) {
+  if (!enabled)
+    s_hdma_scan_valid = false;
+  s_hdma_cpu_charge = enabled;
+}
+
+bool snes_hdma_cpu_charge_enabled(void) { return s_hdma_cpu_charge; }
+
+/* Master clocks into the field (V=0 H=0 is 0) at master time t. */
+static uint32_t snes_beam_field_pos_at(const Snes *snes, uint64_t t) {
+  int64_t p = (int64_t)snes->vPos * 1364 + snes->hPos +
+              ((int64_t)t - (int64_t)snes->beamMasterLast);
+  p %= SNES_FIELD_CLOCKS;
+  if (p < 0)
+    p += SNES_FIELD_CLOCKS;
+  return (uint32_t)p;
+}
+
+/* Master time of the first HDMA point at or after t, and its kind. */
+static uint64_t snes_hdma_next_point(const Snes *snes, uint64_t t, int *line) {
+  const uint32_t p = snes_beam_field_pos_at(snes, t);
+  const uint32_t v = p / 1364u, h = p % 1364u;
+  uint32_t q;
+  if (v == 0u && h <= SNES_HDMA_INIT_H) {
+    q = SNES_HDMA_INIT_H;
+    *line = -1;
+  } else if (v < 225u && h <= SNES_HDMA_STEP_H) {
+    q = v * 1364u + SNES_HDMA_STEP_H;
+    *line = (int)v;
+  } else if (v < 224u) {
+    q = (v + 1u) * 1364u + SNES_HDMA_STEP_H;
+    *line = (int)v + 1;
+  } else {
+    q = SNES_FIELD_CLOCKS + SNES_HDMA_INIT_H; /* the next field's init */
+    *line = -1;
+  }
+  return t + (q - p);
+}
+
+uint64_t snes_hdma_cpu_catch_up(Snes *snes, uint64_t *clock, bool charge) {
+  uint64_t added = 0;
+  if (!s_hdma_cpu_charge || !snes || !snes->dma || !clock)
+    return 0;
+  if (!s_hdma_scan_valid || *clock < s_hdma_upto ||
+      *clock - s_hdma_upto > 4096ull * 1364u) {
+    s_hdma_scan_valid = true;
+    s_hdma_upto = *clock;
+    s_hdma_next = snes_hdma_next_point(snes, *clock, &s_hdma_next_line);
+    return 0;
+  }
+  while (s_hdma_next < *clock) {
+    const uint32_t cost = s_hdma_next_line < 0
+                              ? dma_initHdma(snes->dma)
+                              : dma_doHdmaNoTransfer(snes->dma);
+    s_hdma_next = snes_hdma_next_point(snes, s_hdma_next + 1u, &s_hdma_next_line);
+    if (charge && cost) {
+      *clock += cost;
+      added += cost;
+    }
+  }
+  s_hdma_upto = *clock;
+  return added;
+}
+
 static bool s_raster_irq_beam_off;
 void snes_set_raster_irq_beam_enabled(bool enabled) {
   s_raster_irq_beam_off = !enabled;
@@ -236,6 +322,7 @@ void snes_reset(Snes* snes, bool hard) {
   dma_reset(snes->dma);
   ppu_reset(snes->ppu);
   ppu_rasterReset();   /* the previous machine's fields are not this one's */
+  s_hdma_scan_valid = false;
   if (hard)
     memset(snes->ram, 0, 0x20000);
   snes->ramAdr = 0;

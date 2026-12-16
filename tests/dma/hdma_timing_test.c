@@ -136,6 +136,98 @@ static int check(bool condition, const char *message) {
     return condition ? 0 : 1;
 }
 
+/* HDMA's CPU time for a host that walks HDMA after the CPU half
+ * (snes_hdma_cpu_catch_up): every HDMA point the clock passes is stepped
+ * where the beam meets it and its cost is added to the clock; parked time
+ * steps without charging; nothing happens while the charge is off. */
+static int test_hdma_cpu_catch_up(Snes *snes, Dma *dma) {
+    int failures = 0;
+    uint64_t clock;
+    uint64_t added;
+
+    dma_reset(dma);
+    memset(ram, 0, sizeof ram);
+    memset(ppu_regs, 0, sizeof ppu_regs);
+    snes->hPos = 0;
+    snes->vPos = 0;
+    snes->beamMasterLast = 1000;
+    snes->hdmaBeamOff = true;
+    snes->hIrqEnabled = snes->vIrqEnabled = false;
+    snes->inIrq = false;
+
+    /* Direct mode 0 on channel 0: two lines with a transfer each, then the
+     * terminator. Init 18 + 8, each of the two lines 18 + 8 + 8. */
+    ram[0x0400] = 0x82;
+    ram[0x0401] = 0x11;
+    ram[0x0402] = 0x22;
+    ram[0x0403] = 0x00;
+    dma_write(dma, 0x4300, 0x00);
+    dma_write(dma, 0x4301, 0x29);
+    dma_write(dma, 0x4302, 0x00);
+    dma_write(dma, 0x4303, 0x04);
+    dma_write(dma, 0x4304, 0x7e);
+    dma_startDma(dma, 0x01, true);
+
+    /* Off: no stepping, nothing added. */
+    {
+        const uint16_t table_before = dma->channel[0].tableAdr;
+        snes_set_hdma_cpu_charge(false);
+        clock = 1000;
+        (void)snes_hdma_cpu_catch_up(snes, &clock, true);
+        clock = 1000 + 5000;
+        added = snes_hdma_cpu_catch_up(snes, &clock, true);
+        failures += check(added == 0 && clock == 6000, "the charge does nothing while off");
+        failures += check(dma->channel[0].tableAdr == table_before,
+                          "the charge steps nothing while off");
+    }
+
+    snes_set_hdma_cpu_charge(true);
+    failures += check(snes_hdma_cpu_charge_enabled(), "the charge reports itself on");
+    clock = 1000;   /* the beam stands at V=0 H=0 at master 1000 */
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 0 && clock == 1000, "the first call only starts the scan");
+
+    clock = 1020;   /* the init at V=0 H=20 is not due before the clock passes it */
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 0 && clock == 1020, "the init is not due at H=20 itself");
+    clock = 1021;
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 26 && clock == 1047, "the init at V=0 H=20 is charged");
+    failures += check(dma->channel[0].tableAdr == 0x0401, "the init loaded the line count");
+
+    clock = 1000 + 1106;   /* not past line 0's step yet: [upto, clock) */
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 0, "a step at the clock itself is not yet due");
+    clock = 1000 + 1107;
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 34 && clock == 1000 + 1107 + 34, "line 0's step at H=1106 is charged");
+    failures += check(dma->channel[0].tableAdr == 0x0402, "line 0's step advanced the table");
+    failures += check(ppu_regs[0x29] == 0x00, "the charge's step transfers nothing");
+
+    /* Parked time: line 1's step is stepped, not charged. */
+    clock = 1000 + 1364 + 1200;
+    added = snes_hdma_cpu_catch_up(snes, &clock, false);
+    failures += check(added == 0 && clock == 1000 + 1364 + 1200, "parked time adds nothing");
+    failures += check(dma->channel[0].terminated, "parked time still steps the table");
+
+    /* The rest of the field and into the next: a terminated channel costs
+     * nothing until the next init. */
+    clock = 1000 + 262u * 1364u + 20u;
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 0, "a terminated channel costs nothing for the rest of the field");
+    clock = 1000 + 262u * 1364u + 21u;
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 26, "the next field's init is charged again");
+
+    /* A clock that went backwards restarts the scan without stepping. */
+    clock = 500;
+    added = snes_hdma_cpu_catch_up(snes, &clock, true);
+    failures += check(added == 0 && clock == 500, "a clock that went back restarts the scan");
+
+    snes_set_hdma_cpu_charge(false);
+    return failures;
+}
+
 int main(void) {
     Snes snes = {0};
     Dma *dma = dma_init(&snes);
@@ -293,6 +385,8 @@ int main(void) {
     snes_advance_master_cycles(&snes, 50);
     failures += check(snes.hPos == 451,
                       "subsequent clocks advance while IRQ remains pending");
+
+    failures += test_hdma_cpu_catch_up(&snes, dma);
 
     dma_free(dma);
     if (failures) return 1;

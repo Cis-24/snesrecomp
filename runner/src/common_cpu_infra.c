@@ -961,8 +961,25 @@ void WatchdogFrameStart(void) {
  * exempted rather than charged. */
 uint64_t g_refresh_charged_upto;
 static uint64_t s_refresh_phase;
-void snes_refresh_exempt(void) { g_refresh_charged_upto = g_cpu.master_cycles; }
+/* HDMA rides on the same two calls (snes_hdma_cpu_catch_up, snes.h): every
+ * HDMA point that executed time crossed is charged here, before the refresh,
+ * so the refresh counts HDMA time as elapsed time like DMA time; parked time
+ * steps the points without charging them. Inert unless the host enabled it.
+ *
+ * Per block in generated code, per opcode in the interpreter, as the refresh,
+ * and not at register accesses: a block's prologue books the fetches of all
+ * its instructions, so at a port access inside it the clock already stands at
+ * the block's end, and a step charged there landed before an access the
+ * console makes ahead of it (FF6's `sty $2140 / cpy $2140 / bne` handshake
+ * loop books 8 fetches before its write). */
+void snes_refresh_exempt(void) {
+  g_refresh_charged_upto = g_cpu.master_cycles;
+  if (g_snes)
+    snes_hdma_cpu_catch_up(g_snes, &g_cpu.master_cycles, false);
+}
 void snes_refresh_charge(void) {
+  if (g_snes)
+    snes_hdma_cpu_catch_up(g_snes, &g_cpu.master_cycles, true);
   uint64_t m = g_cpu.master_cycles;
   if (g_refresh_charged_upto == 0 || m < g_refresh_charged_upto) {
     g_refresh_charged_upto = m;
