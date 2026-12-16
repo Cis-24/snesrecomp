@@ -227,6 +227,10 @@ uint64_t g_apu_last_sync_master = 0;
  * its total per frame varies with recompilation coverage. */
 static uint64_t g_apu_frame_start_master;
 static RtlApuFrameClock g_apu_frame_clock;
+/* The carried fraction of an SPC cycle when the master clock follows the beam
+ * (apu_frame_clock.h rtl_apu_clock_finish_carry). Host accounting: not in the
+ * rollback residue, 0 after a reset or a load (one SPC cycle at most). */
+static uint64_t g_apu_frame_rem;
 static bool g_extended_frame_timing;
 static bool g_apu_frame_time_valid;
 
@@ -275,6 +279,9 @@ static int16 g_audio_last_output_r;
 static void rtl_sync_apu_frame_boundary(void);
 
 static uint64_t rtl_apu_guest_cycle(void) {
+  if (g_extended_frame_timing && snes_beam_on_master_clock())
+    return rtl_apu_clock_now_carry(&g_apu_frame_clock, g_cpu.master_cycles,
+                                   g_apu_frame_rem);
   if (g_extended_frame_timing)
     return rtl_apu_clock_now(&g_apu_frame_clock, g_cpu.master_cycles);
   uint64_t within = g_cpu.master_cycles - g_apu_frame_start_master;
@@ -502,6 +509,7 @@ void rtl_reset_host_pacing(void) {
   snes_frame_counter = 0;
   g_apu_frame_time_valid = false;
   g_apu_frame_clock = (RtlApuFrameClock){0};
+  g_apu_frame_rem = 0;
   g_apu_frame_start_master = g_cpu.master_cycles;
   g_main_cpu_cycles_estimate = 0;
   g_apu_pace_cycles_estimate = 0;
@@ -1339,6 +1347,7 @@ static void rtl_rb_residue_apply(const RtlRollbackResidue *r) {
   dma_hdma_pending_init_set(g_snes->dma, r->hdma_pending_init);
   ppu_rb_residue_set(g_snes->ppu, &r->ppu_rb);
   g_apu_frame_clock = r->apu_frame_clock;
+  g_apu_frame_rem = 0;
 }
 
 static RtlRollbackResidue s_loaded_execution;
@@ -2228,9 +2237,12 @@ static void rtl_sync_apu_frame_boundary(void) {
   /* RtlRunFrame has already incremented snes_frame_counter. This is the exact
    * boundary after the completed frame; adding its stale within-frame master
    * offset here would count the frame body twice. */
-  uint64_t boundary = g_extended_frame_timing
-      ? rtl_apu_clock_finish(&g_apu_frame_clock, g_cpu.master_cycles)
-      : (uint64_t)snes_frame_counter * RTL_APU_CYCLES_PER_FRAME;
+  uint64_t boundary = !g_extended_frame_timing
+      ? (uint64_t)snes_frame_counter * RTL_APU_CYCLES_PER_FRAME
+      : snes_beam_on_master_clock()
+      ? rtl_apu_clock_finish_carry(&g_apu_frame_clock, g_cpu.master_cycles,
+                                   &g_apu_frame_rem)
+      : rtl_apu_clock_finish(&g_apu_frame_clock, g_cpu.master_cycles);
   /* An NMI-disabled loader can consume many video periods in one host
    * iteration (SM's unpause restoration takes 42-44 on the original ROM).
    * Publishing all of that PCM under one lock overflows the bounded FIFO,

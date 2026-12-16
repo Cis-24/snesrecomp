@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -286,6 +287,54 @@ int main(void) {
   end = rtl_apu_clock_finish(&clock, 100);
   failures += check(end == to_first_vblank,
                     "a WAI-short first frame still reaches the first vblank");
+
+  /* A master clock that follows the beam (beam frame driver): iterations end
+   * a few clocks short of a field after ones that overshot it. The carry
+   * clock keeps the SPC on master x 17088 / 357368 after every iteration; the
+   * whole-field minimum credited each short iteration a full field. */
+  {
+    RtlApuFrameClock carry = {0}, floored = {0};
+    uint64_t rem = 0, master = 1000, total = 0;
+    bool exact = true;
+    rtl_apu_clock_begin(&carry, master);
+    rtl_apu_clock_begin(&floored, master);
+    master += 225ull * 1364ull;   /* reset to the first vblank */
+    total += 225ull * 1364ull;
+    (void)rtl_apu_clock_finish_carry(&carry, master, &rem);
+    (void)rtl_apu_clock_finish(&floored, master);
+    for (unsigned frame = 0; frame < 1000; ++frame) {
+      const uint64_t len = RTL_MASTER_CYCLES_PER_FRAME + ((frame & 1) ? 700u : 0u) -
+                           ((frame & 1) ? 0u : 700u);
+      rtl_apu_clock_begin(&carry, master);
+      rtl_apu_clock_begin(&floored, master);
+      master += len;
+      total += len;
+      end = rtl_apu_clock_finish_carry(&carry, master, &rem);
+      (void)rtl_apu_clock_finish(&floored, master);
+      exact &= end == total * RTL_APU_CYCLES_PER_FRAME / RTL_MASTER_CYCLES_PER_FRAME;
+      exact &= rtl_apu_clock_now_carry(&carry, master, rem) == end;
+    }
+    failures += check(exact, "the carry clock stays on master x 17088 / 357368");
+    failures += check(floored.next_guest > carry.next_guest + 1000,
+                      "the whole-field minimum runs ahead on short iterations");
+    rtl_apu_clock_begin(&carry, master);
+    exact = true;
+    for (uint64_t w = 0; w < 4000u; w += 7u)
+      exact &= rtl_apu_clock_now_carry(&carry, master + w, rem) ==
+               (total + w) * RTL_APU_CYCLES_PER_FRAME / RTL_MASTER_CYCLES_PER_FRAME;
+    failures += check(exact, "within an iteration the carry clock includes the fraction");
+
+    carry = (RtlApuFrameClock){0};
+    rem = 0;
+    rtl_apu_clock_begin(&carry, 0);
+    end = rtl_apu_clock_finish_carry(&carry, 100, &rem);
+    failures += check(end == to_first_vblank && rem == 0 && carry.last_duration == end,
+                      "the carry clock still ends a short first iteration at the first vblank");
+    rtl_apu_clock_begin(&carry, 100);
+    end = rtl_apu_clock_finish_carry(&carry, 100, &rem);
+    failures += check(end == to_first_vblank && carry.last_duration == 1,
+                      "an empty later iteration adds nothing and still counts as finished");
+  }
 
 #if !SNESRECOMP_SPC_DIAGNOSTICS
   failures += check(g_spc_pc_histogram[0] == 0 &&
